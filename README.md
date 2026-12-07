@@ -342,6 +342,183 @@ python3 examples/run_solution_demo.py --keep     # 保留服务便于 curl
 现场台：`POST /api/events/enter` 新增可选字段 `solution_id`（随入槽实绩
 保存并导出）。
 
+## 课程相纸额度与放大作业结算（离线用纸 + 管理台释放再发放）
+
+在同一套 Python 标准库 + SQLite + `httpkit` 框架上新增的第二条业务线：
+摄影学校的放大作业按**课程相纸额度**用纸。管理台登记课程总张数与每个学生
+的个人上限，把额度按「课程 × 学生 × 暗房现场台」发放；额度一旦发放即由
+指定现场台**独占**。两个暗房放大台各自持库、可长时间断网作业并可随时重启；
+管理台分批接收作业实绩与额度停用记录，按原作业、各笔额度实际扣用结算，
+只有「额度已停用 + 全部最终实绩到齐」才把未用张数释放回课程与学生重新发放。
+
+| 角色 | 模块 | 默认端口 | 数据库 |
+| --- | --- | --- | --- |
+| 相纸额度管理台（学校控制台） | `filmflow.paper_admin_app` | 8130 | `runtime/paper_demo/paper_admin.db` |
+| 文华暗房相纸现场台 D1 | `filmflow.paper_field_app` | 8131 | `runtime/paper_demo/field_d1.db` |
+| 晨光暗房相纸现场台 D2 | `filmflow.paper_field_app` | 8132 | `runtime/paper_demo/field_d2.db` |
+
+与原有胶片业务完全解耦：新增 4 个模块、1 个示例、1 个测试文件，不改动
+胶片排程/档案/药液任何代码；全部为模拟数据。
+
+### 一键可复跑 HTTP 示例（两个分别持库、可重启的现场台）
+
+```bash
+cd /workspace
+python3 examples/run_paper_demo.py            # 约十几秒，自启/停止 3 个子进程
+python3 examples/run_paper_demo.py --keep     # 跑完保留 8130/8131/8132 便于 curl
+```
+
+脚本做 105 项断言，完整演示题目要求的故事线（固定模拟时钟
+`2026-12-08 09:00 +08:00`，事件时刻显式给定，不真实等待）：
+
+1. **登记与双控发放**：课程 `C2026` 总 100 张；S01 个人上限 60、S02 上限 40；
+   发放 Q1=30/Q2=10（S01→D1）、Q3=20（S01→D2，同一学生跨暗房）、
+   Q4=20（S02→D2）、Q5=15（S02→D1），共 95 张；S01 上限恰好占满，
+   再发 1 张被 `student_cap_exceeded` 拒；课程仅剩 5，申请 10 被
+   `course_quota_exceeded` 拒；发放同号重放不产生第二笔、同号改内容 409。
+2. **领取持久化与重复不增量**：D1/D2 经现场台服务端从管理台拉取额度并
+   upsert 到各自 SQLite；D1 连拉 3 次仍是同样 3 笔、张数不叠加；两台现场台
+   kill 后用同一 db/端口/参数重启，额度账完整。
+3. **断网用纸与多作业竞争**：**停掉管理台进程**后，D1/D2 仅凭本地库办理：
+   J-D1-01 在 Q1 预留 12（随后 D1 中途重启，作业与预留仍在）；J-D1-03
+   一笔作业跨 Q1:8+Q2:7 两笔额度；超额预留被拒且作业不落库；**6 路并发
+   各抢 Q2 仅剩的 1 张，SQLite 写锁串行裁决恰好 3 笔成功**，赢家取消后
+   预留释放；J-D1-04 预留后取消（未用纸，2 张全额恢复）；J1 办结实 10
+   （含 1 废片，退 2）、J3 跨额度办结实 14（Q1 退 1、Q2 满用，含 2 废片）、
+   J5 实 14；D2 上 Q3 两单实扣 8+11、Q4 取消一单并办结实 18。
+4. **停用闸门与先后顺序**：管理台同库重启后对 Q1 下停用令；D1 拉取时因
+   J-D1-02 仍预留 Q1:10 而**停用不生效**（返回 `open_reservations`）；
+   办结末笔 J-D1-02（实 9）后再次拉取，Q1 才在现场停用，生成确定性记录
+   `DEACT-Q1`（含全部 3 笔作业号），此后在 Q1 新建预留被 `quota_deactivated` 拒。
+5. **停用先到、末笔实绩迟到、回执丢失**：批次 B1 只含停用记录 + J1/J3 实绩
+   （独缺 J2），并注入一次 `drop_response`——业务已提交而响应丢失，客户端
+   看到 `TransportError`；同批同号重送返回原结果 `replayed=true`。管理台
+   此时 Q1 为 `deactivation_recorded`、闸门 `missing_jobs=[J-D1-02]`、
+   `released_sheets=0`，课程可发仍为 5、S01 仍为 0，**不提前释放**。
+6. **到齐结算与重复传输账目**：B2 送达迟到的 J2（Q1 实 9）→ 闸门打开，
+   Q1 按 10+7+9=**26 张**结算、释放 30−26=**4 张**；B2 整批重放、新批次
+   重复发 J2、重复发停用记录均按自然键去重（`duplicate_jobs/
+   duplicate_deactivations`），Q1 始终 3 行结算合计 26、只有一笔 REL 释放
+   4；批次同号改内容 409 `idempotency_conflict`；同作业号改报不同实际数
+   409 `job_report_conflict`，账目不变。
+7. **释放后再发放与闭环**：释放的 4 张以 Q6 再发给 S01/D1（个人盘重新占满、
+   课程可发回到 5）；另发 Q7=5 给 S02/D2 后课程 100 张与 S02 上限 40 同时
+   恰好占满，再发被拒；D1 拉到 Q6 并开办 J-D1-06 用满 4 张（含废片）、
+   上报、停用 Q6（实绩已先到 → 立即关闭、释放 0）。
+8. **重启延续与守恒查询**：最后重启 D1 与管理台，9 单 D1 作业（5 完成 +
+   4 取消）与 Q1/Q6 停用记录全部延续；总览满足课程守恒
+   `100 = 现场持有 70 + 已结算消耗 30 + 可发放 0`，S01/S02 个人上限同样
+   守恒；`/api/paper/settlements` 可按额度 Q1 或作业 J-D1-03 查逐笔拆分。
+
+日志与数据库留在 `runtime/paper_demo/`（`logs/*.log`、`*.db`、`pids/*.pid`），
+复跑脚本会先清理上一轮进程与目录。
+
+### 手工启动三个终端
+
+```bash
+# 终端 1：管理台（课程/学生/发放/结算/释放的权威端）
+python3 -m filmflow.paper_admin_app --db runtime/manual/paper_admin.db \
+    --host 127.0.0.1 --port 8130
+
+# 终端 2：D1 现场台（--admin 指向管理台，拉取由本进程服务端发起）
+python3 -m filmflow.paper_field_app --db runtime/manual/paper_d1.db \
+    --site-id D1 --site-name 文华暗房 --host 127.0.0.1 --port 8131 \
+    --admin http://127.0.0.1:8130
+
+# 终端 3：D2 现场台
+python3 -m filmflow.paper_field_app --db runtime/manual/paper_d2.db \
+    --site-id D2 --site-name 晨光暗房 --host 127.0.0.1 --port 8132 \
+    --admin http://127.0.0.1:8130
+```
+
+### 账目模型与不变量（`filmflow/paper_store.py` + `filmflow/paper_field.py`）
+
+* **发放即占用**：管理台在一个 `BEGIN IMMEDIATE` 事务内按保守口径校验——
+  课程可发 `= total_sheets − Σ未关闭额度.sheets − Σ已关闭额度.used_total`；
+  学生可发 `= cap_sheets − Σ该生未关闭额度.sheets − Σ该生已关闭额度.used_total`。
+  未关闭额度按**整笔张数**在途冻结（哪怕还没用），关闭时才把实际用量转入
+  消耗、把未用部分放回可发盘。因此课程总量与个人上限在任何并发/重放下都
+  不可能超发。
+* **现场额度账全部由分配行派生**：
+  `available = sheets − Σreserved(状态 reserved 的作业) − Σactual(状态 completed)`。
+  作业创建可显式给 `allocations:[{quota_id, sheets}]`（一笔作业跨多笔额度，
+  各额度须同课程/同学生/本站且未停用、可用足额）；省略时按额度号贪心自动
+  分配。预留行在作业办结后转为实际扣用（未用自动回可用），在取消后随状态
+  离开 reserved 而释放。
+* **结算与释放闸门**：批次上报按 `job_id` 落 `paper_sync_jobs` 与
+  `paper_job_allocations`（作业×额度的预留/实际），按 `quota_id` 落
+  `paper_deactivations`。额度关闭（`closed`）当且仅当：停用记录已到，且
+  停用记录 `job_ids` 所列每笔作业都已有终态（completed/cancelled）报告；
+  关闭在同一事务内计算 `used_total = Σ实际扣用`、`released = sheets − used`
+  并写 `paper_releases`。关闭只发生一次，重放/重复批次不可能二次释放。
+* **乱序/晚报/重复**：作业报告支持 `reserved → completed/cancelled` 生命周期
+  推进；同 `job_id` 同内容哈希去重，同号不同内容（或终态冲突）409
+  `job_report_conflict`；批次与每个写请求另带 `op_id`，同号同内容返回原
+  响应（`replayed=true`），同号改内容 409 `idempotency_conflict`，幂等
+  记录随库持久、重启有效。
+* **停用竞争的完整先后顺序**：停用令经 `GET /api/paper/field/quotas` 的
+  `deactivate_requested` 标志下发；现场 `pull` 在同一事务内 upsert 快照后
+  逐笔执行闸门——仍有 reserved 分配则写 `deactivation_blocked`（不生成停用
+  记录），预留清零才写确定性记录 `DEACT-<quota_id>` 并置 `deactivated_at`。
+  现场所有写操作都是单事务 `BEGIN IMMEDIATE`，并发的开办/办结/取消/拉取
+  停用由 SQLite 库级写锁串行化，必有一个完整顺序：停用先提交则后续预留
+  409 `quota_deactivated`；预留先提交则本次停用被挡、等作业办结后下一次
+  拉取才生效。管理台的发放/批次结算/释放同样全部走单事务与聚合重算。
+* **故障注入**：两个 app 都挂载与既有系统相同的 `/api/paper/sim/faults`
+  内存故障板（进程重启清除），示例用一次性 `drop_response` 演示回执丢失后
+  的同号重送。
+
+### 相纸管理台 API（8130）
+
+| 方法路径 | 说明 |
+| --- | --- |
+| `GET /api/paper/health` | 健康检查（含库路径） |
+| `POST/GET/DELETE /api/paper/sim/faults[...]` | 故障规则注入/查看/清除 |
+| `POST /api/paper/courses` | 登记课程 `{op_id,course_id,name,total_sheets,at?}`（同号幂等） |
+| `GET /api/paper/courses` / `GET /api/paper/courses/{id}` | 课程列表/详情（含余额、学生、额度） |
+| `POST /api/paper/students` | 登记学生个人上限 `{op_id,course_id,student_id,name,cap_sheets}` |
+| `GET /api/paper/students?course_id=` | 学生及个人余额/额度 |
+| `POST /api/paper/quotas` | 发放额度 `{op_id,quota_id?,course_id,student_id,site_id,sheets,note?}`；课程/个人双控，超额 409 |
+| `GET /api/paper/quotas[?course_id=&student_id=&site_id=&status=]` | 额度列表（含 category、gate、已结算/预留） |
+| `GET /api/paper/quotas/{quota_id}` | 额度详情 + 作业×额度结算明细 + 停用记录 + 释放审计 |
+| `POST /api/paper/admin/quotas/{quota_id}/deactivate` | 管理员下发停用令（`op_id` 幂等；已关闭 409） |
+| `GET /api/paper/field/quotas?site_id=D1` | 现场台拉取用：本站额度快照 + `deactivate_requested` 标志 |
+| `POST /api/paper/sync/batches` | 分批接收 `{op_id,site_id,at?,jobs:[...],deactivations:[...]}`；幂等批次 + 记录级去重/冲突 + 闸门关闭释放 |
+| `GET /api/paper/sync/batches` | 批次审计（每批入账/去重/关闭/待结算计数） |
+| `GET /api/paper/settlements[?quota_id=&job_id=&course_id=&student_id=]` | 按额度和作业查询结算明细 |
+| `GET /api/paper/admin/overview[?course_id=&student_id=]` | 按课程/学生汇总：已结算用量、现场持有、待结算、已释放、可发放 |
+
+作业记录协议（批次 `jobs[]`，与现场导出包同形）：
+
+```json
+{"job_id":"J-D1-02","site_id":"D1","course_id":"C2026","student_id":"S01",
+ "status":"completed","estimated_sheets":10,"actual_total":9,"waste_sheets":0,
+ "created_at":1796691600,"completed_at":1796691920,
+ "allocations":[{"quota_id":"Q1","reserved_sheets":10,"actual_sheets":9}]}
+```
+
+停用记录协议（`deactivations[]`）：
+
+```json
+{"record_id":"DEACT-Q1","quota_id":"Q1","site_id":"D1",
+ "deactivated_at":1796691921,"job_ids":["J-D1-01","J-D1-02","J-D1-03"]}
+```
+
+### 相纸现场台 API（8131/8132）
+
+| 方法路径 | 说明 |
+| --- | --- |
+| `GET /api/paper/health` / `GET /api/paper/meta` 风格健康字段 | 本台 `site_id`、库路径、管理台地址 |
+| `POST /api/paper/quotas/pull` | 服务端调用管理台拉取本站额度，本地 upsert 持久化并执行停用闸门；返回各笔额度账与停用执行结果（重复拉取不增量） |
+| `GET /api/paper/quotas` / `GET /api/paper/quotas/{id}` | 各笔额度 `sheets/reserved_sheets/used_sheets/available_sheets/deactivation_state` 及关联作业 |
+| `GET /api/paper/deactivations` | 本台已落的停用记录 |
+| `POST /api/paper/jobs` | 开办作业并预留 `{op_id,job_id,course_id,student_id,estimated_sheets?,allocations?:[{quota_id,sheets}]}`；跨多额度/自动分配/竞争拒绝 |
+| `GET /api/paper/jobs[?status=]` / `GET /api/paper/jobs/{id}` | 作业及每笔额度的预留/实际/退回与额度账 |
+| `POST /api/paper/jobs/{id}/complete` | 办结 `{op_id,at?,actual_total?,waste_sheets?,actual_allocations:[{quota_id,actual}]}`；每笔实际≤预留，缺省按预留全用 |
+| `POST /api/paper/jobs/{id}/cancel` | 取消预留中作业（`{op_id,at?,reason?}`），预留全额恢复 |
+| `GET /api/paper/export/bundle` | 全量导出（额度账 + 全部作业 + 停用记录），供管理台分批接收 |
+| `POST/GET/DELETE /api/paper/sim/faults[...]` | 故障注入（与其他后端一致） |
+
 ## 测试
 
 ```bash
@@ -361,12 +538,21 @@ python3 -m unittest discover -s tests -v
   药液）、现场入槽记编号、用液导入（迟报/重复/未知编号缺证/不可达台）、通知
   阈值（含等于）与命中/未归还清单、领取整夹暂停与解除恢复、另一份通知继续阻止、
   更正即时改变领取结果、领取与通知并发可串行化、同库重启延续（11 项）。
+* `tests/test_paper.py`：相纸课程/个人双控发放与同号幂等、末笔实绩迟到的停用
+  释放闸门与释放后再发放（Store 级）；线程内真实 HTTP 的拉取幂等与现场台重启
+  延续、跨额度作业生命周期、8 路并发抢额度恰好 3 赢家、10 路并发发放不超发、
+  停用闸门+回执丢失重放+批次/作业同号异内容拒绝+重复传输不重复释放，以及
+  12 轮「取消 vs 停用」并发竞争的完整先后顺序收敛（8 项）。
 * `examples/run_demo.py`：三个**子进程**（含两次现场台 kill/重启）的端到端
   65 项断言，是题目要求的示例本身。
 * `examples/run_archive_demo.py`：两个现场台 + 底片档案借阅台**子进程**的
   换夹后领取端到端示例（32 项断言，含档案台重启）。
 * `examples/run_solution_demo.py`：现场台 + 档案台**子进程**的药液追溯端到端
   示例（50+ 项断言）：旧液经转移和补配后，迟报与来源更正怎样改变可交付结果。
+* `examples/run_paper_demo.py`：相纸管理台 + D1/D2 两个持库现场台**子进程**的
+  相纸领用/离线作业/竞争/停用先到末笔迟到/释放再发放/重复账目端到端示例
+  （105 项断言，含管理台停止期间离线作业、D1/D2/管理台多次 kill 重启、
+  6 路并发竞争与一次性回执丢失注入）。
 
 ## 目录
 
@@ -384,11 +570,17 @@ filmflow/
   scheduler_app.py   排程台进程入口与路由
   field_app.py       现场台进程入口与路由（含移交协议、入槽记药液编号）
   archive_app.py     底片档案借阅台进程入口与路由（含现场证据核实/用液导入/停借闸门）
+  paper_store.py     相纸管理台 schema 与课程/学生/发放/批次结算/停用释放领域逻辑
+  paper_field.py     相纸现场台 schema 与本地额度账/作业预留办结取消/停用闸门/导出
+  paper_admin_app.py 相纸管理台进程入口与路由（8130，发放/同步批次/总览明细）
+  paper_field_app.py 相纸现场台进程入口与路由（8131/8132，拉取/离线作业/导出）
 examples/run_demo.py          处理管端到端演示（自启/重启三进程）
 examples/run_archive_demo.py  底片收档→预约→换夹→换夹后领取→归还演示
 examples/run_solution_demo.py 药液台账→用液导入→停借通知→更正/迟报改变交付演示
-tests/               单元 + HTTP 集成测试
-runtime/demo/        演示运行后生成的库、日志、pid（可删除）
+examples/run_paper_demo.py    课程相纸发放→离线作业竞争→停用/迟到结算→释放再发放演示
+tests/               单元 + HTTP 集成测试（test_paper.py 覆盖相纸子系统）
+runtime/demo/        胶片演示运行后生成的库、日志、pid（可删除）
+runtime/archive_demo/、runtime/solution_demo/、runtime/paper_demo/  各示例独立运行目录
 ```
 
 ## 边界说明

@@ -4,7 +4,7 @@
 **槽型**与**浸泡秒数上下界**；同一管内所有卷在每一步进入同一个槽；
 槽按卷数计容量，且一批的**清洗完成前该槽不能办理下一批**。
 
-本仓库用 Python 标准库（`http.server` + `sqlite3` + `urllib`）实现三个
+本仓库用 Python 标准库（`http.server` + `sqlite3` + `urllib`）实现四个
 **可独立启动、各持自己 SQLite 库**的 HTTP 后端：
 
 | 角色 | 模块 | 默认端口 | 数据库 |
@@ -12,6 +12,7 @@
 | 排程台 | `filmflow.scheduler_app` | 8100 | `runtime/demo/scheduler.db` |
 | 文华暗房现场台（D1） | `filmflow.field_app` | 8101 | `runtime/demo/field_d1.db` |
 | 晨光暗房现场台（D2） | `filmflow.field_app` | 8102 | `runtime/demo/field_d2.db` |
+| 底片档案借阅台 | `filmflow.archive_app` | 8103 | `runtime/demo/archive.db` |
 
 全部时间以整数 Unix 秒在内部运算，JSON 中同时给出 ISO-8601；演示使用固定
 模拟时钟 `2026-12-08 09:00 (+08:00)`，事件时刻由脚本显式给定，**不真实等待、
@@ -199,6 +200,75 @@ curl -s -X POST localhost:8102/api/sim/faults -H 'Content-Type: application/json
 | `POST /api/handoffs/{id}/send` / `.../resend` | 原台送达 / 幂等重送 |
 | `POST/GET/DELETE /api/sim/faults[...]` | 故障注入 |
 
+## 底片档案借阅台（底片借阅/换夹）
+
+第四个**独立进程、独立 SQLite 库**的后端（模块 `filmflow.archive_app`，默认端口
+8103，库 `runtime/demo/archive.db`）。它把冲洗完成的底片以**档案夹**为出借单位
+管理：学生按「卷号+帧号」预约，管理员可沿帧间裁片/跨卷重装换夹，换夹后已接受
+的预约仍须能履行。收档时通过现场台核实证据；**借阅期间无需任何现场台在线**。
+
+```bash
+python3 -m filmflow.archive_app --db runtime/manual/archive.db --port 8103 \
+    --station D1=http://127.0.0.1:8101 --station D2=http://127.0.0.1:8102 \
+    --scheduler http://127.0.0.1:8100      # --scheduler 可选，用于取权威配方
+```
+
+### 业务规则（由 SQLite 事务 + 唯一索引强制）
+
+* **收档** `POST /api/rolls/intake`：登记卷号、正整数总帧数、初始档案夹；
+  先从配置的现场台（及可选排程台）核实该卷**配方每一步都有合格的实际取出记录**
+  （`events/remove` 中该卷 `roll_actuals.verdict=within`）。仅有计划、记录缺失、
+  早取/晚取、或所有现场台都拿不到证据，一律 409 拒绝；配方与证据快照随卷落库。
+  同一卷只收一次（`roll_already_archived`），帧号从 1 起，初始夹编号不可与任何
+  现存/退役夹重复。
+* **重装换夹** `POST /api/remounts`：整批重装指定的**在库**夹，给出新夹及其中
+  各片条的原卷与连续帧范围。原夹中的每帧必须**恰好进入一个新夹**（不多不少，
+  否则 `partition_mismatch`）；源夹已出借（`folder_lent`）/已退役、新夹编号与
+  现存或退役编号重复（`folder_id_reused`，退役编号不可复用）均拒绝。重装在同一
+  事务内把每张**待领取单**的锁迁移到新夹，并在落库前重检全部预约条件：新夹内
+  任何帧不在该单许可内（`remount_permit_violation`）、或同一新夹被两张单需要
+  （`remount_lock_conflict`）都会让**整批失败、不留中间态**。
+* **预约** `POST /api/loans`：含申请帧 `requested` 与本单获准接触帧 `permitted`，
+  两者均可跨卷（支持 `frames:[..]` 或 `start_frame/end_frame`）。一次锁定覆盖全部
+  申请帧的现存夹；夹内其他帧也必须在许可内（否则 `folder_escape`）；同一夹不能
+  同时供两张有效借阅单占用（应用层检查 `folder_busy` + 库内唯一索引兜底）。
+  申请帧必须全部在许可内（`request_not_permitted`）。
+* **领取** `POST /api/loans/{id}/pickup`：按**当时**交付的夹号与各夹实际帧范围
+  整单出库，交付清单快照不可变；可选 `delivered` 申报清单，与当前应交付不一致
+  则 `manifest_mismatch`。
+* **取消** `POST /api/loans/{id}/cancel`：仅待领取单可取消；已出库单不能靠取消
+  改掉历史交付（`invalid_loan_state`）。
+* **归还** `POST /api/loans/{id}/return`：出库后按**原交付清单**整单归还，期间
+  其他夹的重装不影响历史交付；可选 `returned` 清单核对，不一致拒绝。
+* **可串行化**：全部写操作在单个 `BEGIN IMMEDIATE` 事务内完成，SQLite 库级写锁
+  使重装/预约/领取/取消/归还的竞争必有一个完整的先后顺序；极端唯一索引冲突返回
+  确定性 409 `serialization_conflict`。
+* **幂等**：每个写请求必须带 `op_id`；同号同内容重送返回原结果（`replayed=true`，
+  收档重放不再访问现场台），同号改内容 409 `idempotency_conflict`；幂等记录随库
+  持久，重启后继续有效。
+
+### 底片借阅台 API 摘要
+
+| 方法路径 | 说明 |
+| --- | --- |
+| `GET /api/health` | 健康检查（含库路径、现场台配置） |
+| `POST /api/rolls/intake` | 收档：核实现场合格取出证据后登记卷/总帧数/初始夹（op_id 幂等） |
+| `GET /api/rolls` | 已收档卷（含配方与证据快照、核实拉取日志） |
+| `GET /api/folders` / `GET /api/folders/lent` / `GET /api/folders/{id}` | 全部/已借出/单个档案夹（含片条范围与换夹历史） |
+| `POST /api/remounts` / `GET /api/remounts` | 整批换夹（失败整批回滚）/换夹审计（含锁迁移） |
+| `POST /api/loans` / `GET /api/loans` / `GET /api/loans/{id}` | 预约/列表/详情（含当前锁定夹与实际帧范围） |
+| `GET /api/loans/{id}/delivery-plan` | 预约当前该交哪些夹；历史单返回历次交付快照 |
+| `POST /api/loans/{id}/pickup` / `.../cancel` / `.../return` | 领取整单出库 / 待领取取消 / 按原清单整单归还 |
+| `GET /api/deliveries?loan_id=` | 历次实际交付（领取/归还时刻与不可变清单） |
+| `POST/GET/DELETE /api/sim/faults[...]` | 故障注入规则 |
+
+可复跑示例（自启两个现场台 + 档案台，32 项断言，含重启与失败回滚）：
+
+```bash
+python3 examples/run_archive_demo.py            # 跑完自动关闭
+python3 examples/run_archive_demo.py --keep     # 保留服务（8111/8112/8113）便于 curl
+```
+
 ## 测试
 
 ```bash
@@ -210,8 +280,14 @@ python3 -m unittest discover -s tests -v
 * `tests/test_http_api.py`：线程内真实 HTTP 服务验证处理单闸门、封管验签、
   丢回执→`receipt_unknown`→重启式新 Store 读取→幂等重送原回执、伪凭据 401、
   排程台 seed/plan/evaluate 全链路（3 项）。
+* `tests/test_archive.py`：底片借阅台收档证据门槛（无证据/晚取/同卷重复/幂等）、
+  预约夹逃逸与占用互斥、换夹分区不变量/退役号不复用/待领取单条件重检整批回滚、
+  换夹后按新夹领取快照、按原清单归还、同号改内容拒绝、8 路并发只一个赢家、
+  重装与预约并发可串行化、同库重启状态延续（9 项）。
 * `examples/run_demo.py`：三个**子进程**（含两次现场台 kill/重启）的端到端
   65 项断言，是题目要求的示例本身。
+* `examples/run_archive_demo.py`：两个现场台 + 底片档案借阅台**子进程**的
+  换夹后领取端到端示例（32 项断言，含档案台重启）。
 
 ## 目录
 
@@ -220,13 +296,16 @@ filmflow/
   domain.py          领域数据结构与时间解析/显示
   planner.py         合管分组 + DFS 调度 + 不可行诊断 + 计划序列化
   replan.py          实绩分析、超窗剔除、槽日历播种、后缀续排
-  security.py        封管凭据/回执 HMAC 与确定性回执号
+  security.py        封管凭据/回执 HMAC 与确定性回执号、规范化 JSON
   storage.py         排程台/现场台两套 SQLite schema 与仓库
+  archive_store.py   底片档案库 schema 与收档/换夹/预约/领取/归还领域逻辑
   httpkit.py         标准库 JSON HTTP 框架、故障板、HTTP 客户端
   seed.py            演示场景（两暗房/8 槽/2 路线/6 卷）
   scheduler_app.py   排程台进程入口与路由
   field_app.py       现场台进程入口与路由（含移交协议）
-examples/run_demo.py 端到端演示（自启/重启三进程）
+  archive_app.py     底片档案借阅台进程入口与路由（含现场证据核实）
+examples/run_demo.py          处理管端到端演示（自启/重启三进程）
+examples/run_archive_demo.py  底片收档→预约→换夹→换夹后领取→归还演示
 tests/               单元 + HTTP 集成测试
 runtime/demo/        演示运行后生成的库、日志、pid（可删除）
 ```

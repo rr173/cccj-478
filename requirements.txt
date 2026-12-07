@@ -1,0 +1,4 @@
+# 本项目仅使用 Python 3.11 标准库（http.server / sqlite3 / urllib / hmac ...）
+# 无需安装任何第三方依赖。
+#
+# 运行环境要求：Python >= 3.10（开发与验证使用 3.11.2）。

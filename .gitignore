@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+runtime/
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/

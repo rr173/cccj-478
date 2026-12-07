@@ -269,6 +269,79 @@ python3 examples/run_archive_demo.py            # 跑完自动关闭
 python3 examples/run_archive_demo.py --keep     # 保留服务（8111/8112/8113）便于 curl
 ```
 
+## 药液批次追溯与停借判定（暗房原液问题 → 档案台拦截交付）
+
+在底片档案借阅台之上扩展的追溯能力（模块 `filmflow/solutions.py`，数据仍在
+`archive.db`）：暗房发现一批原液有问题时，学校能查出**哪些底片实际接触过
+达到停借浓度的药液**，并在档案台拦住下一次交付。可复跑示例（自启现场台
+8121 + 档案台 8123，50+ 项断言）：
+
+```bash
+python3 examples/run_solution_demo.py            # 跑完自动关闭
+python3 examples/run_solution_demo.py --keep     # 保留服务便于 curl
+```
+
+### 业务规则
+
+* **药液台账**（档案台，管理员）：
+  * `POST /api/solutions/adds` 登记加入：原液批号 + 容器 + **正整数毫升**；
+    `POST /api/solutions/transfers` 把容器中一部分移入另一容器；
+    `POST /api/solutions/discards` 弃置一部分。
+  * 容器内液体均匀混合，移出与留下的各批比例相同；成分用**精确分数**
+    （`fractions.Fraction`）表示，停借下限「等于也命中」不含浮点误差。
+  * 一次转移在**同一事务**内同时扣减来源、增加目标；余额不足整笔拒绝
+    （409 `insufficient_volume`）。容器排空后不发编号，可重新加注复用。
+  * 每份变动后的**非空**药液获得确定性编号 `SOL-<容器>-<序号>`，供现场台
+    在实际入槽记录中引用；已倒空/已用过的历史版本永久保留可查。
+  * `POST /api/solutions/adds/{add_id}/correct` 更正某笔加入登记的**认定
+    批号**：实际体积与操作顺序保持原样，系统按操作日志整体重放，以新认定
+    的来源重算这笔加入影响的**每一份**药液——包括早已用过或倒空的。
+* **用液实绩**（现场台 → 档案台）：
+  * 现场台 `POST /api/events/enter` 接受可选 `solution_id` 并随入槽实绩
+    持久保存——断开档案台也能记下已取得的编号；只凭计划不能登记用液
+    （编号只能挂在实际入槽事件上）。
+  * 档案台 `POST /api/imports/field-usage` 按已配置的现场台导入入槽及
+    对应取出实绩，**只把药液关联到实际取出记录所列的卷**；允许迟报与
+    重复导入（按 现场台+事件号 去重）；已导入的记录日后判定无需现场台
+    在线。带编号的实绩在收档时也纳入同一判定（收档响应附接触状态）；
+    **编号未知 → 报告缺证，不能按未受影响办理**；不带编号的实绩仍按
+    旧流程收档。
+* **停借通知**（档案台，质检）：
+  * `POST /api/notices` 指定问题批号与最低体积分数（大于 0、至多 100%，
+    等于下限也命中）；只要一卷有一次实绩达到任一**生效**通知的下限，
+    该卷即受影响。`POST /api/notices/{id}/lift` 解除通知。
+  * `GET /api/notices/{id}/impact` 按每份通知列出命中的卷、取出记录与
+    对应比例，并列出**实际交付过这些卷且还未归还**的清单（召回单）。
+  * **领取闸门**：`POST /api/loans/{id}/pickup` 检查本次实交的**整个
+    档案夹**——哪怕只申请了同夹的其他底片，只要夹内有受影响或缺证的卷
+    就暂停整单交付（409 `delivery_suspended`）；暂停时**保留预约**，
+    归还、取消和换夹照常办理。
+  * 批号更正、实绩导入或解除通知生效后，后续领取**立即按当前证据判定**；
+    另一份仍生效的通知可继续阻止领取。更正和通知变更**不能改写**实际
+    冲洗与已发生的交付。全部写操作仍在单个 `BEGIN IMMEDIATE` 事务内
+    完成——更正/通知/导入/领取的竞争必有完整的业务先后顺序；`op_id`
+    写入重送规则继续适用（409 不落幂等记录，证据变化后重试即重新判定）。
+
+### 新增 API 摘要（档案台）
+
+| 方法路径 | 说明 |
+| --- | --- |
+| `POST /api/solutions/adds` | 登记加入（批号+容器+正整数毫升），发药液编号 |
+| `POST /api/solutions/transfers` | 容器间转移（同事务扣减/增加，余额不足整笔拒绝） |
+| `POST /api/solutions/discards` | 弃置一部分（按比例扣减各批） |
+| `POST /api/solutions/adds/{add_id}/correct` | 更正加入登记的认定批号，重算全部受影响药液 |
+| `GET /api/solutions[?container_id=&current=]` / `GET /api/solutions/{id}` | 药液版本与精确成分/百分比 |
+| `GET /api/containers` / `GET /api/containers/{id}` | 容器现状（含排空/复用） |
+| `GET /api/solution-ops` | 台账操作日志与批号更正审计 |
+| `POST /api/imports/field-usage` | 按配置现场台导入入槽+取出实绩（迟报/重复均可，op_id 幂等） |
+| `GET /api/usage/events` / `GET /api/usage/exposures?roll_id=` | 已导入实绩 / 卷↔药液关联 |
+| `GET /api/rolls/{roll_id}/exposure` | 单卷当前判定：clear/affected/evidence_missing 及命中明细 |
+| `POST /api/notices` / `POST /api/notices/{id}/lift` | 登记/解除停借通知 |
+| `GET /api/notices` / `GET /api/notices/{id}/impact` | 通知列表 / 命中卷+取出记录+比例+未归还交付清单 |
+
+现场台：`POST /api/events/enter` 新增可选字段 `solution_id`（随入槽实绩
+保存并导出）。
+
 ## 测试
 
 ```bash
@@ -284,10 +357,16 @@ python3 -m unittest discover -s tests -v
   预约夹逃逸与占用互斥、换夹分区不变量/退役号不复用/待领取单条件重检整批回滚、
   换夹后按新夹领取快照、按原清单归还、同号改内容拒绝、8 路并发只一个赢家、
   重装与预约并发可串行化、同库重启状态延续（9 项）。
+* `tests/test_solution.py`：药液台账比例/余额/排空复用、批号更正重算（含已倒空
+  药液）、现场入槽记编号、用液导入（迟报/重复/未知编号缺证/不可达台）、通知
+  阈值（含等于）与命中/未归还清单、领取整夹暂停与解除恢复、另一份通知继续阻止、
+  更正即时改变领取结果、领取与通知并发可串行化、同库重启延续（11 项）。
 * `examples/run_demo.py`：三个**子进程**（含两次现场台 kill/重启）的端到端
   65 项断言，是题目要求的示例本身。
 * `examples/run_archive_demo.py`：两个现场台 + 底片档案借阅台**子进程**的
   换夹后领取端到端示例（32 项断言，含档案台重启）。
+* `examples/run_solution_demo.py`：现场台 + 档案台**子进程**的药液追溯端到端
+  示例（50+ 项断言）：旧液经转移和补配后，迟报与来源更正怎样改变可交付结果。
 
 ## 目录
 
@@ -299,13 +378,15 @@ filmflow/
   security.py        封管凭据/回执 HMAC 与确定性回执号、规范化 JSON
   storage.py         排程台/现场台两套 SQLite schema 与仓库
   archive_store.py   底片档案库 schema 与收档/换夹/预约/领取/归还领域逻辑
+  solutions.py       药液台账/用液实绩/停借通知/追溯判定（精确分数成分）
   httpkit.py         标准库 JSON HTTP 框架、故障板、HTTP 客户端
   seed.py            演示场景（两暗房/8 槽/2 路线/6 卷）
   scheduler_app.py   排程台进程入口与路由
-  field_app.py       现场台进程入口与路由（含移交协议）
-  archive_app.py     底片档案借阅台进程入口与路由（含现场证据核实）
+  field_app.py       现场台进程入口与路由（含移交协议、入槽记药液编号）
+  archive_app.py     底片档案借阅台进程入口与路由（含现场证据核实/用液导入/停借闸门）
 examples/run_demo.py          处理管端到端演示（自启/重启三进程）
 examples/run_archive_demo.py  底片收档→预约→换夹→换夹后领取→归还演示
+examples/run_solution_demo.py 药液台账→用液导入→停借通知→更正/迟报改变交付演示
 tests/               单元 + HTTP 集成测试
 runtime/demo/        演示运行后生成的库、日志、pid（可删除）
 ```

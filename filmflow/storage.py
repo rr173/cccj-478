@@ -452,6 +452,7 @@ CREATE TABLE IF NOT EXISTS events (
     occurred_at INTEGER NOT NULL,
     reported_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
+    solution_id TEXT,
     payload_json TEXT
 );
 CREATE TABLE IF NOT EXISTS roll_actuals (
@@ -510,6 +511,17 @@ class FieldStore:
     def __init__(self, path: str):
         self.path = path
         init_schema(path, FIELD_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """旧库就地升级：events 增加 solution_id（药液编号）列。"""
+        conn = connect_db(self.path)
+        try:
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+            if "solution_id" not in cols:
+                conn.execute("ALTER TABLE events ADD COLUMN solution_id TEXT")
+        finally:
+            conn.close()
 
     # -- 基础配置 -----------------------------------------------------------
     def configure_site(self, site_id: str, name: Optional[str], peers: dict[str, str]) -> None:
@@ -681,6 +693,7 @@ class FieldStore:
         reported_at: int,
         roll_actuals: Optional[list[dict[str, Any]]] = None,
         payload: Optional[dict[str, Any]] = None,
+        solution_id: Optional[str] = None,
     ) -> dict[str, Any]:
         with transaction(self.path) as conn:
             step = conn.execute(
@@ -690,10 +703,10 @@ class FieldStore:
             slot_id = step["slot_id"] if step else (payload or {}).get("slot_id")
             conn.execute(
                 "INSERT INTO events(event_id,order_id,tube_id,site_id,step_index,kind,occurred_at,"
-                "reported_at,created_at,payload_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "reported_at,created_at,solution_id,payload_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     event_id, order["order_id"], order["tube_id"], order["site_id"], step_index, kind,
-                    occurred_at, reported_at, now_ts(),
+                    occurred_at, reported_at, now_ts(), solution_id,
                     json.dumps(payload or {}, ensure_ascii=False),
                 ),
             )

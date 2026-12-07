@@ -19,6 +19,33 @@ from typing import Any, Callable, Optional
 
 from .security import canonical_json
 from .domain import parse_ts
+from .solutions import (
+    SOLUTION_SCHEMA,
+    apply_add,
+    apply_correction,
+    apply_discard,
+    apply_transfer,
+    determine_roll,
+    frac_str,
+    get_container,
+    get_notice,
+    get_solution,
+    import_site_events,
+    list_containers,
+    list_corrections,
+    list_exposures,
+    list_notices,
+    list_ops,
+    list_solutions,
+    list_usage_events,
+    notice_impact,
+    parse_percent,
+    pending_enters,
+    require_label,
+    require_positive_int_ml,
+    suspension_for_rolls,
+    unknown_solution_ids,
+)
 from .storage import connect_db, init_schema, new_id, now_ts, transaction
 
 ARCHIVE_SCHEMA = """
@@ -102,7 +129,7 @@ CREATE TABLE IF NOT EXISTS operations (
     response_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
-"""
+""" + SOLUTION_SCHEMA
 
 
 class ArchiveError(Exception):
@@ -389,6 +416,9 @@ class ArchiveStore:
                 " VALUES(?,?,1,?,?)",
                 (folder_id, roll_id, total, at),
             )
+            # 带编号的实绩在收档时也纳入同一判定：附上该卷当前接触状态
+            # （缺证/受影响只报告，不改变旧收档流程本身）
+            exposure = determine_roll(conn, roll_id)
             return {
                 "roll_id": roll_id,
                 "total_frames": total,
@@ -397,6 +427,12 @@ class ArchiveStore:
                 "qualified_step_indices": sorted({e["step_index"] for e in evidence
                                                   if e.get("verdict") == "within"}),
                 "evidence_count": len(evidence),
+                "exposure": {
+                    "status": exposure["status"],
+                    "hit_notice_ids": sorted({h["notice_id"] for h in exposure["hits"]}),
+                    "missing_solution_ids": sorted({m["solution_id"]
+                                                    for m in exposure["missing_evidence"]}),
+                },
                 "folder": self._folder_summary_conn(conn, folder_id),
             }
 
@@ -709,6 +745,22 @@ class ArchiveStore:
                         "申报的实际交付清单与当前应交付夹/帧范围不一致",
                         {"expected": manifest, "delivered": request["delivered"]},
                     )
+            # 停借闸门：检查本次实交的整个档案夹——哪怕只申请了同夹的其他
+            # 底片，只要夹内有受影响/缺证的卷就暂停整单交付；预约保留。
+            manifest_rolls = sorted({
+                strip["roll_id"] for item in manifest for strip in item["ranges"]
+            })
+            suspended = suspension_for_rolls(conn, manifest_rolls)
+            if suspended:
+                raise ArchiveError(
+                    409, "delivery_suspended",
+                    "本次实交档案夹内含有受停借通知影响或用液缺证的卷，"
+                    "整单暂停交付（预约保留；归还、取消、换夹照常办理；"
+                    "批号更正/实绩导入/通知解除后按当前证据重试）",
+                    {"loan_id": loan_id,
+                     "folders_checked": [item["folder_id"] for item in manifest],
+                     "suspended_rolls": suspended},
+                )
             delivery_id = new_id("DLV")
             conn.execute(
                 "INSERT INTO deliveries(delivery_id,loan_id,picked_at,manifest_json,created_at)"
@@ -811,6 +863,234 @@ class ArchiveStore:
 
         return self._write(op_id, "return", request, worker)
 
+    # -- 药液台账：加入/转移/弃置/更正 ----------------------------------------
+    def solution_add(self, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        op_id = request.get("op_id")
+        at = parse_ts(request.get("at")) or now_ts()
+
+        def worker(conn: sqlite3.Connection) -> dict[str, Any]:
+            ref_id = request.get("add_id") or new_id("ADD")
+            container_id = require_label(request.get("container_id"), "container_id")
+            batch_id = require_label(request.get("batch_id"), "batch_id")
+            volume = require_positive_int_ml(request.get("volume_ml"))
+            self._check_ref_free(conn, ref_id)
+            result = apply_add(conn, ref_id, container_id, batch_id, volume, at)
+            result["message"] = (
+                f"已登记加入：{volume} ml 批号 {batch_id} → 容器 {container_id}；"
+                "非空内容物获得可供现场台引用的药液编号")
+            return result
+
+        return self._write(op_id, "solution_add", request, worker)
+
+    def solution_transfer(self, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        op_id = request.get("op_id")
+        at = parse_ts(request.get("at")) or now_ts()
+
+        def worker(conn: sqlite3.Connection) -> dict[str, Any]:
+            ref_id = request.get("transfer_id") or new_id("TR")
+            from_container = require_label(request.get("from_container_id"), "from_container_id")
+            to_container = require_label(request.get("to_container_id"), "to_container_id")
+            if from_container == to_container:
+                raise ArchiveError(400, "same_container", "来源与目标容器相同，转移无意义")
+            volume = require_positive_int_ml(request.get("volume_ml"))
+            self._check_ref_free(conn, ref_id)
+            # 同一事务内同时扣减来源、增加目标；余额不足整笔拒绝（apply_transfer 内校验）
+            result = apply_transfer(conn, ref_id, from_container, to_container, volume, at)
+            result["message"] = (
+                f"已转移 {volume} ml：{from_container} → {to_container}，"
+                "移出与留下的各批比例相同（均匀混合）")
+            return result
+
+        return self._write(op_id, "solution_transfer", request, worker)
+
+    def solution_discard(self, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        op_id = request.get("op_id")
+        at = parse_ts(request.get("at")) or now_ts()
+
+        def worker(conn: sqlite3.Connection) -> dict[str, Any]:
+            ref_id = request.get("discard_id") or new_id("DIS")
+            container_id = require_label(request.get("container_id"), "container_id")
+            volume = require_positive_int_ml(request.get("volume_ml"))
+            self._check_ref_free(conn, ref_id)
+            result = apply_discard(conn, ref_id, container_id, volume, at)
+            result["message"] = f"已弃置 {volume} ml：容器 {container_id} 按比例扣减各批"
+            return result
+
+        return self._write(op_id, "solution_discard", request, worker)
+
+    def solution_correct(self, add_id: str, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        op_id = request.get("op_id")
+        at = parse_ts(request.get("at")) or now_ts()
+
+        def worker(conn: sqlite3.Connection) -> dict[str, Any]:
+            new_batch = require_label(request.get("new_batch_id"), "new_batch_id")
+            return apply_correction(conn, add_id, new_batch, at)
+
+        return self._write(op_id, "solution_correct", request, worker)
+
+    @staticmethod
+    def _check_ref_free(conn: sqlite3.Connection, ref_id: str) -> None:
+        row = conn.execute(
+            "SELECT kind FROM solution_ops WHERE ref_id=?", (ref_id,)
+        ).fetchone()
+        if row is not None:
+            raise ArchiveError(409, "duplicate_ref",
+                               f"台账操作编号 {ref_id} 已存在（{row['kind']}），编号不能复用",
+                               {"ref_id": ref_id})
+
+    # -- 用液实绩导入 ----------------------------------------------------------
+    def import_field_usage(
+        self, request: dict[str, Any], site_events: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], bool]:
+        """把各现场台拉取到的入槽/取出实绩落库；重复导入按事件号去重。"""
+        op_id = request.get("op_id")
+        at = parse_ts(request.get("at")) or now_ts()
+
+        def worker(conn: sqlite3.Connection) -> dict[str, Any]:
+            import_id = new_id("IMP")
+            per_site = []
+            for item in site_events:
+                per_site.append(import_site_events(
+                    conn, item["site_id"], item.get("events", []), import_id, at))
+            return {
+                "import_id": import_id,
+                "imported_at": at,
+                "sites": per_site,
+                "unknown_solution_ids": unknown_solution_ids(conn),
+                "pending_enters": pending_enters(conn),
+                "message": "只把药液关联到实际取出记录所列的卷；迟报与重复导入均可",
+            }
+
+        return self._write(op_id, "import_usage", request, worker)
+
+    # -- 停借通知 --------------------------------------------------------------
+    def notice_register(self, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        op_id = request.get("op_id")
+        at = parse_ts(request.get("at")) or now_ts()
+
+        def worker(conn: sqlite3.Connection) -> dict[str, Any]:
+            notice_id = request.get("notice_id") or new_id("NTC")
+            batch_id = require_label(request.get("batch_id"), "batch_id")
+            pct = parse_percent(request.get("min_fraction_percent"))
+            if conn.execute("SELECT 1 FROM stop_notices WHERE notice_id=?",
+                            (notice_id,)).fetchone():
+                raise ArchiveError(409, "notice_exists",
+                                   f"停借通知 {notice_id} 已存在", {"notice_id": notice_id})
+            conn.execute(
+                "INSERT INTO stop_notices(notice_id,batch_id,min_fraction_percent,status,"
+                "created_at,lifted_at) VALUES(?,?,?,'active',?,NULL)",
+                (notice_id, batch_id, frac_str(pct), at),
+            )
+            notice = get_notice(conn, notice_id)
+            return {
+                "notice": notice,
+                "impact": notice_impact(conn, notice),
+                "message": f"停借通知生效：批号 {batch_id} 体积分数达到 "
+                           f"{frac_str(pct)}%（含等于）即命中",
+            }
+
+        return self._write(op_id, "notice_register", request, worker)
+
+    def notice_lift(self, notice_id: str, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        op_id = request.get("op_id")
+        at = parse_ts(request.get("at")) or now_ts()
+
+        def worker(conn: sqlite3.Connection) -> dict[str, Any]:
+            notice = get_notice(conn, notice_id)
+            if notice is None:
+                raise ArchiveError(404, "notice_not_found", f"停借通知不存在: {notice_id}")
+            if notice["status"] != "active":
+                raise ArchiveError(409, "notice_already_lifted",
+                                   f"停借通知 {notice_id} 已解除", {"notice_id": notice_id})
+            conn.execute(
+                "UPDATE stop_notices SET status='lifted', lifted_at=? WHERE notice_id=?",
+                (at, notice_id),
+            )
+            updated = get_notice(conn, notice_id)
+            return {
+                "notice": updated,
+                "message": "停借通知已解除；后续领取立即按当前证据判定"
+                           "（其他仍生效的通知可继续阻止领取）",
+            }
+
+        return self._write(op_id, "notice_lift", request, worker)
+
+    # -- 药液/用液/通知 查询 ----------------------------------------------------
+    def list_solutions(self, container_id: Optional[str] = None,
+                       current_only: bool = False) -> list[dict[str, Any]]:
+        conn = connect_db(self.path)
+        try:
+            return list_solutions(conn, container_id=container_id, current_only=current_only)
+        finally:
+            conn.close()
+
+    def get_solution(self, solution_id: str) -> Optional[dict[str, Any]]:
+        conn = connect_db(self.path)
+        try:
+            return get_solution(conn, solution_id)
+        finally:
+            conn.close()
+
+    def list_containers(self) -> list[dict[str, Any]]:
+        conn = connect_db(self.path)
+        try:
+            return list_containers(conn)
+        finally:
+            conn.close()
+
+    def get_container(self, container_id: str) -> dict[str, Any]:
+        conn = connect_db(self.path)
+        try:
+            return get_container(conn, container_id)
+        finally:
+            conn.close()
+
+    def list_solution_ops(self) -> dict[str, Any]:
+        conn = connect_db(self.path)
+        try:
+            return {"ops": list_ops(conn), "corrections": list_corrections(conn)}
+        finally:
+            conn.close()
+
+    def list_usage_events(self, site_id: Optional[str] = None,
+                          roll_id: Optional[str] = None) -> list[dict[str, Any]]:
+        conn = connect_db(self.path)
+        try:
+            return list_usage_events(conn, site_id=site_id, roll_id=roll_id)
+        finally:
+            conn.close()
+
+    def list_exposures(self, roll_id: Optional[str] = None) -> list[dict[str, Any]]:
+        conn = connect_db(self.path)
+        try:
+            return list_exposures(conn, roll_id=roll_id)
+        finally:
+            conn.close()
+
+    def roll_exposure(self, roll_id: str) -> dict[str, Any]:
+        conn = connect_db(self.path)
+        try:
+            return determine_roll(conn, roll_id)
+        finally:
+            conn.close()
+
+    def list_notices(self, active_only: bool = False) -> list[dict[str, Any]]:
+        conn = connect_db(self.path)
+        try:
+            return list_notices(conn, active_only=active_only)
+        finally:
+            conn.close()
+
+    def notice_impact(self, notice_id: str) -> Optional[dict[str, Any]]:
+        conn = connect_db(self.path)
+        try:
+            notice = get_notice(conn, notice_id)
+            if notice is None:
+                return None
+            return notice_impact(conn, notice)
+        finally:
+            conn.close()
+
     # -- 查询 ---------------------------------------------------------------
     def list_rolls(self) -> list[dict[str, Any]]:
         conn = connect_db(self.path)
@@ -897,10 +1177,16 @@ class ArchiveStore:
                 locks = [r["folder_id"] for r in conn.execute(
                     "SELECT folder_id FROM loan_locks WHERE loan_id=? ORDER BY folder_id",
                     (loan_id,))]
+                folders = self._build_manifest_conn(conn, locks)
+                manifest_rolls = sorted({
+                    strip["roll_id"] for item in folders for strip in item["ranges"]
+                })
+                suspended = suspension_for_rolls(conn, manifest_rolls)
                 return {
                     "loan_id": loan_id,
                     "status": "pending",
-                    "folders": self._build_manifest_conn(conn, locks),
+                    "folders": folders,
+                    "suspension": {"suspended_rolls": suspended} if suspended else None,
                 }
             deliveries = conn.execute(
                 "SELECT delivery_id,picked_at,returned_at,manifest_json FROM deliveries"

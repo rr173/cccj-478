@@ -136,14 +136,23 @@ def build_router(store: FieldStore, secret: str = SEAL_SECRET,
         _receipt_gate(order)
         if store.has_event(order_id, step_index, "enter"):
             raise HttpError(409, "event_exists", "该工序已有入槽记录，实绩不得重复登记/改写")
+        solution_id = body.get("solution_id")
+        if solution_id is not None and (not isinstance(solution_id, str) or not solution_id.strip()):
+            raise HttpError(400, "bad_solution_id",
+                            "solution_id（药液编号）必须是非空字符串；"
+                            "只凭计划不能登记用液，编号随实际入槽记录保存")
         at = parse_ts(body.get("at")) or now_ts()
         reported_at = parse_ts(body.get("reported_at")) or at
         event_id = body.get("event_id") or new_id("EVT")
         ev = store.add_event(
             event_id, order, step_index, "enter", at, reported_at,
             payload={"operator": body.get("operator", "现场操作员"), "note": body.get("note", "")},
+            solution_id=(solution_id.strip() if isinstance(solution_id, str) else None),
         )
-        return 200, {"ok": True, "event": ev, "message": "已记录实际入槽"}
+        msg = "已记录实际入槽"
+        if solution_id:
+            msg += f"，药液编号 {solution_id.strip()} 已随入槽实绩保存（断开档案台也可登记）"
+        return 200, {"ok": True, "event": ev, "message": msg}
 
     @router.post("/api/events/remove")
     def remove_slot(req: Request) -> tuple[int, dict]:

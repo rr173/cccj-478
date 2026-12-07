@@ -325,6 +325,156 @@ def build_router(
     def list_deliveries(req: Request) -> tuple[int, dict]:
         return 200, {"ok": True, "deliveries": store.list_deliveries(req.q("loan_id"))}
 
+    # -- 药液台账（管理员） ---------------------------------------------------
+    @router.post("/api/solutions/adds")
+    def solution_add(req: Request) -> tuple[int, dict]:
+        try:
+            result, is_replay = store.solution_add(req.body or {})
+        except ArchiveError as err:
+            _raise(err)
+        return 200, {"ok": True, "replayed": is_replay, **result}
+
+    @router.post("/api/solutions/transfers")
+    def solution_transfer(req: Request) -> tuple[int, dict]:
+        try:
+            result, is_replay = store.solution_transfer(req.body or {})
+        except ArchiveError as err:
+            _raise(err)
+        return 200, {"ok": True, "replayed": is_replay, **result}
+
+    @router.post("/api/solutions/discards")
+    def solution_discard(req: Request) -> tuple[int, dict]:
+        try:
+            result, is_replay = store.solution_discard(req.body or {})
+        except ArchiveError as err:
+            _raise(err)
+        return 200, {"ok": True, "replayed": is_replay, **result}
+
+    @router.post("/api/solutions/adds/{add_id}/correct")
+    def solution_correct(req: Request, add_id: str) -> tuple[int, dict]:
+        try:
+            result, is_replay = store.solution_correct(add_id, req.body or {})
+        except ArchiveError as err:
+            _raise(err)
+        return 200, {"ok": True, "replayed": is_replay, **result}
+
+    @router.get("/api/solutions")
+    def solutions(req: Request) -> tuple[int, dict]:
+        return 200, {"ok": True, "solutions": store.list_solutions(
+            container_id=req.q("container_id"),
+            current_only=req.q("current") in ("1", "true", "yes"))}
+
+    @router.get("/api/solutions/{solution_id}")
+    def solution_detail(req: Request, solution_id: str) -> tuple[int, dict]:
+        sol = store.get_solution(solution_id)
+        if sol is None:
+            raise HttpError(404, "solution_not_found", f"药液编号不存在: {solution_id}")
+        return 200, {"ok": True, "solution": sol}
+
+    @router.get("/api/containers")
+    def containers(req: Request) -> tuple[int, dict]:
+        return 200, {"ok": True, "containers": store.list_containers()}
+
+    @router.get("/api/containers/{container_id}")
+    def container_detail(req: Request, container_id: str) -> tuple[int, dict]:
+        return 200, {"ok": True, "container": store.get_container(container_id)}
+
+    @router.get("/api/solution-ops")
+    def solution_ops(req: Request) -> tuple[int, dict]:
+        return 200, {"ok": True, **store.list_solution_ops()}
+
+    # -- 用液实绩导入（按已配置的现场台） --------------------------------------
+    @router.post("/api/imports/field-usage")
+    def import_field_usage(req: Request) -> tuple[int, dict]:
+        body = req.body or {}
+        if not body.get("op_id"):
+            raise HttpError(400, "op_id_required", "写操作必须携带客户端幂等号 op_id")
+        # 重送短路：重放不再访问现场台（已导入的记录日后判定无需现场台在线）
+        try:
+            replayed = store.replay_or_none(body["op_id"], body)
+        except ArchiveError as err:
+            _raise(err)
+        if replayed is not None:
+            return 200, {"ok": True, "replayed": True, **replayed}
+
+        only_site = body.get("site_id")
+        if only_site and only_site not in stations:
+            raise HttpError(404, "station_unknown",
+                            f"现场台 {only_site} 未配置（--station）", {"stations": stations})
+        targets = {only_site: stations[only_site]} if only_site else dict(stations)
+        if not targets:
+            raise HttpError(409, "no_stations", "未配置任何现场台（--station），无法导入")
+        site_events: list[dict[str, Any]] = []
+        fetch_log: list[dict[str, Any]] = []
+        for sid, url in sorted(targets.items()):
+            base = url.rstrip("/")
+            try:
+                status, data = request_json("GET", base + "/api/events", timeout=8.0)
+            except TransportError as exc:
+                if only_site:
+                    raise HttpError(409, "station_unreachable",
+                                    f"现场台 {sid} 暂时不可达，本次导入未生效，可稍后重试: {exc}",
+                                    {"site_id": sid})
+                fetch_log.append({"site_id": sid, "ok": False, "error": str(exc)})
+                continue
+            if status != 200:
+                if only_site:
+                    raise HttpError(409, "station_unreachable",
+                                    f"现场台 {sid} 返回 {status}，本次导入未生效",
+                                    {"site_id": sid, "status": status})
+                fetch_log.append({"site_id": sid, "ok": False, "status": status})
+                continue
+            events = data.get("events", [])
+            fetch_log.append({"site_id": sid, "ok": True, "events": len(events)})
+            site_events.append({"site_id": sid, "events": events})
+        try:
+            result, is_replay = store.import_field_usage(body, site_events)
+        except ArchiveError as err:
+            _raise(err)
+        return 200, {"ok": True, "replayed": is_replay, "fetch_log": fetch_log, **result}
+
+    @router.get("/api/usage/events")
+    def usage_events(req: Request) -> tuple[int, dict]:
+        return 200, {"ok": True, "events": store.list_usage_events(
+            site_id=req.q("site_id"), roll_id=req.q("roll_id"))}
+
+    @router.get("/api/usage/exposures")
+    def usage_exposures(req: Request) -> tuple[int, dict]:
+        return 200, {"ok": True, "exposures": store.list_exposures(roll_id=req.q("roll_id"))}
+
+    @router.get("/api/rolls/{roll_id}/exposure")
+    def roll_exposure(req: Request, roll_id: str) -> tuple[int, dict]:
+        return 200, {"ok": True, **store.roll_exposure(roll_id)}
+
+    # -- 停借通知（质检） ------------------------------------------------------
+    @router.post("/api/notices")
+    def notice_register(req: Request) -> tuple[int, dict]:
+        try:
+            result, is_replay = store.notice_register(req.body or {})
+        except ArchiveError as err:
+            _raise(err)
+        return 200, {"ok": True, "replayed": is_replay, **result}
+
+    @router.post("/api/notices/{notice_id}/lift")
+    def notice_lift(req: Request, notice_id: str) -> tuple[int, dict]:
+        try:
+            result, is_replay = store.notice_lift(notice_id, req.body or {})
+        except ArchiveError as err:
+            _raise(err)
+        return 200, {"ok": True, "replayed": is_replay, **result}
+
+    @router.get("/api/notices")
+    def notices(req: Request) -> tuple[int, dict]:
+        active_only = req.q("status") == "active"
+        return 200, {"ok": True, "notices": store.list_notices(active_only=active_only)}
+
+    @router.get("/api/notices/{notice_id}/impact")
+    def notice_impact(req: Request, notice_id: str) -> tuple[int, dict]:
+        impact = store.notice_impact(notice_id)
+        if impact is None:
+            raise HttpError(404, "notice_not_found", f"停借通知不存在: {notice_id}")
+        return 200, {"ok": True, **impact}
+
     return router
 
 
